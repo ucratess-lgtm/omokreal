@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>👑 공주풍 1:1 실시간 오목 👑</title>
+<style>
+:root {
+  --bg:#fff0f5; --panel:#ffe4f1; --accent:#ff66b3; --muted:#d63384; --line:#ffb6c1;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:#d63384;font-family:ui-sans-serif,system-ui,Segoe UI,Roboto,Apple SD Gothic Neo,Apple Color Emoji, Noto Color Emoji, "맑은 고딕",sans-serif}
+.wrap{max-width:1100px;margin:0 auto;padding:16px;display:grid;grid-template-columns:1fr;gap:16px}
+@media(min-width:768px){.wrap{grid-template-columns:340px 1fr}}
+.card{background:var(--panel);border:2px solid var(--line);border-radius:16px;box-shadow:0 10px 20px rgba(0,0,0,.15);overflow:hidden}
+.card h2{margin:0;padding:16px 18px;border-bottom:1px solid var(--line);font-size:18px}
+.card .body{padding:16px}
+@media(max-width:480px){.card .body{padding:12px}.row{flex-direction:column;gap:4px}}
+input,button,textarea{width:100%;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:#fff0f5;color:#d63384;font-weight:bold;font-family:inherit}
+button{cursor:pointer;background:var(--accent);border:none}
+button:disabled{opacity:.45;cursor:not-allowed}
+.row{display:flex;gap:8px}
+.hint{font-size:12px;color:var(--muted)}
+canvas{width:100%;height:auto;display:block;background:#fff0f5;border-radius:14px;border:6px solid var(--line);max-width:100%}
+.toolbar{display:flex;gap:4px;flex-wrap:wrap;margin-top:8px}
+.toolbar button{flex:1;min-width:48px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.mono{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Courier New", monospace}
+.log{max-height:180px;overflow:auto;font-size:12px;background:#ffe4f1;border:1px dashed var(--line);padding:8px;border-radius:8px}
+.you{color:#ff1493}
+.opp{color:#ff69b4}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <section class="card">
+    <h2>방 만들기 / 참가</h2>
+    <div class="body">
+      <div class="grid">
+        <div>
+          <label class="hint">새 방 만들기 (15x15 오목)</label>
+          <button id="btnCreate" disabled>새 방 만들기</button>
+        </div>
+        <div>
+          <label class="hint">방 코드 입력 (예: ABC123)</label>
+          <div class="row">
+            <input id="roomInput" placeholder="방 코드" />
+            <button id="btnJoin" style="width:auto;white-space:nowrap" disabled>참가</button>
+          </div>
+        </div>
+      </div>
+      <div style="height:12px"></div>
+      <div class="hint mono">방코드: <span id="roomCode">-</span> | 너: <span id="meRole">-</span> | 차례: <span id="turnTxt">-</span></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>보드</h2>
+    <div class="body">
+      <canvas id="board" width="750" height="750"></canvas>
+      <div class="toolbar">
+        <button id="btnReset" disabled>리셋</button>
+        <button id="btnResign" disabled>기권</button>
+        <button id="btnCopy" disabled>방코드 복사</button>
+        <button id="btnSwap" disabled>선/후 교환</button>
+      </div>
+      <div class="log mono" id="log"></div>
+    </div>
+  </section>
+</div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-app.js";
+import { getDatabase, ref, set, onValue, update } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-database.js";
+import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-auth.js";
+
+const el=id=>document.getElementById(id);
+const boardEl=el('board');
+const ctx=boardEl.getContext('2d');
+const logEl=el('log');
+const N=15, CELL=boardEl.width/(N+1);
+let db=null, roomId=null, myRole=null, state=null;
+
+const randCode=()=>Math.random().toString(36).slice(2,8).toUpperCase();
+const logMsg=(msg,who='sys')=>{
+  const div=document.createElement('div');
+  if(who==='me') div.classList.add('you');
+  if(who==='opp') div.classList.add('opp');
+  div.textContent=`[${new Date().toLocaleTimeString()}] ${msg}`;
+  logEl.prepend(div);
+};
+
+function drawBoard(){
+  ctx.fillStyle = '#fff0f5';
+  ctx.fillRect(0, 0, boardEl.width, boardEl.height);
+
+  ctx.strokeStyle = '#ffb6c1';
+  ctx.lineWidth = 2;
+
+  for(let i=1;i<=N;i++){
+    const p = i*CELL;
+    ctx.beginPath(); ctx.moveTo(CELL, p); ctx.lineTo(N*CELL, p); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(p, CELL); ctx.lineTo(p, N*CELL); ctx.stroke();
+  }
+
+  const stars = [3,7,11];
+  ctx.fillStyle = '#d63384';
+  stars.forEach(r => stars.forEach(c => {
+    ctx.beginPath();
+    ctx.arc(c*CELL + CELL, r*CELL + CELL, 4, 0, Math.PI*2);
+    ctx.fill();
+  }));
+
+  if(!state || !state.board) return;
+
+  for(let r=0;r<N;r++){
+    for(let c=0;c<N;c++){
+      const v = state.board[r][c];
+      if(!v) continue;
+      const x = (c+1)*CELL;
+      const y = (r+1)*CELL;
+      ctx.beginPath();
+      ctx.arc(x, y, CELL*0.42, 0, Math.PI*2);
+      ctx.fillStyle = v==='black' ? '#222' : '#ff66b3';
+      ctx.fill();
+      ctx.strokeStyle = v==='black' ? '#111' : '#d63384';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  }
+}
+
+function checkWin(board,r,c,color){
+  const directions = [[0,1],[1,0],[1,1],[1,-1]];
+  for(const [dr,dc] of directions){
+    let count=1;
+    for(let k=1;k<5;k++){
+      const nr=r+dr*k, nc=c+dc*k;
+      if(nr<0||nr>=N||nc<0||nc>=N) break;
+      if(board[nr][nc]===color) count++; else break;
+    }
+    for(let k=1;k<5;k++){
+      const nr=r-dr*k, nc=c-dc*k;
+      if(nr<0||nr>=N||nc<0||nc>=N) break;
+      if(board[nr][nc]===color) count++; else break;
+    }
+    if(count>=5) return true;
+  }
+  return false;
+}
+
+const emptyBoard=()=>Array.from({length:N},()=>Array(N).fill(""));
+
+const firebaseConfig = {
+  apiKey: "AIzaSyDnqvsSrcsOubrct7UN_9mP8FkLiDb7UAU",
+  authDomain: "dddddd-97b62.firebaseapp.com",
+  databaseURL: "https://dddddd-97b62-default-rtdb.firebaseio.com",
+  projectId: "dddddd-97b62",
+  storageBucket: "dddddd-97b62.firebasestorage.app",
+  messagingSenderId: "1028627545288",
+  appId: "1:1028627545288:web:596b1ab8ab1920849bb9fd"
+};
+
+async function autoConnectFirebase(){
+  try{
+    const app = initializeApp(firebaseConfig);
+    db = getDatabase(app);
+    const auth = getAuth(app);
+    await signInAnonymously(auth);
+    logMsg('✅ Firebase 자동 연결 성공!');
+    el('btnCreate').disabled = false;
+    el('btnJoin').disabled = false;
+  }catch(e){
+    logMsg('❌ 자동 연결 실패: '+e.message);
+  }
+}
+window.addEventListener('DOMContentLoaded', autoConnectFirebase);
+
+el('btnCreate').onclick=async()=>{
+  roomId=randCode();
+  myRole='black';
+  el('roomCode').textContent=roomId;
+  el('meRole').textContent=myRole;
+  const roomRef=ref(db,'rooms/'+roomId);
+  await set(roomRef,{board: emptyBoard(), turn:'black', createdAt: Date.now()});
+  logMsg(`방 생성됨! 코드: ${roomId}`, 'me');
+  startListening(roomId);
+  updateToolbar();
+};
+
+el('btnJoin').onclick=async()=>{
+  roomId=el('roomInput').value.trim().toUpperCase();
+  if(!roomId) return logMsg('방 코드 입력 필요');
+  const roomRef=ref(db,'rooms/'+roomId);
+  const snap=await (await import("https://www.gstatic.com/firebasejs/9.22.0/firebase-database.js")).get(roomRef);
+  if(!snap.exists()) return logMsg('방 없음');
+  myRole='white';
+  el('roomCode').textContent=roomId;
+  el('meRole').textContent=myRole;
+  logMsg(`방 참가! 역할: ${myRole}`, 'me');
+  startListening(roomId);
+  updateToolbar();
+};
+
+function startListening(rid){
+  const roomRef=ref(db,'rooms/'+rid);
+  onValue(roomRef,snap=>{
+    state=snap.val();
+    drawBoard();
+    el('turnTxt').textContent = state?.winner ? '게임 종료' : state?.turn || '-';
+  });
+}
+
+boardEl.onclick = boardEl.ontouchstart = (e) => {
+  e.preventDefault();
+  if(!state||!myRole || state.winner) return;
+
+  const touch = e.touches ? e.touches[0] : e;
+  const rect = boardEl.getBoundingClientRect();
+  const scaleX = boardEl.width / rect.width;
+  const scaleY = boardEl.height / rect.height;
+  const x = (touch.clientX - rect.left) * scaleX;
+  const y = (touch.clientY - rect.top) * scaleY;
+
+  const c = Math.round((x - CELL) / CELL);
+  const r = Math.round((y - CELL) / CELL);
+
+  if(r<0||c<0||r>=N||c>=N) return;
+  if(state.board[r][c] || state.turn!==myRole) return;
+
+  const newBoard = JSON.parse(JSON.stringify(state.board));
+  newBoard[r][c] = myRole;
+
+  const cellRef = ref(db,'rooms/'+roomId+'/board/'+r+'/'+c);
+  set(cellRef,myRole).then(()=>{
+    if(checkWin(newBoard,r,c,myRole)){
+      logMsg(`${myRole==='black'?'검은돌':'핑크돌'} 승리!`,'me');
+      update(ref(db,'rooms/'+roomId),{board:newBoard, turn:null, winner: myRole});
+    }else{
+      update(ref(db,'rooms/'+roomId),{board:newBoard, turn: myRole==='black'?'white':'black'});
+      logMsg(`(${r+1},${c+1}) 두었음`,'me');
+    }
+  });
+};
+
+function updateToolbar(){
+  const isInRoom = !!roomId && !!myRole;
+  el('btnReset').disabled = !isInRoom;
+  el('btnResign').disabled = !isInRoom || !!state?.winner;
+  el('btnCopy').disabled = !isInRoom;
+  el('btnSwap').disabled = !isInRoom || !!state?.winner;
+}
+
+// 버튼 기능
+el('btnCopy').onclick = ()=>{
+  navigator.clipboard.writeText(roomId).then(()=>logMsg('방 코드 복사 완료','me')).catch(()=>logMsg('복사 실패','me'));
+};
+el('btnReset').onclick = ()=>{
+  if(!roomId) return;
+  set(ref(db,'rooms/'+roomId),{board:emptyBoard(), turn:'black', createdAt: Date.now()});
+  logMsg('보드 초기화','me');
+};
+el('btnResign').onclick = ()=>{
+  if(!roomId) return;
+  const winner = myRole==='black'?'white':'black';
+  update(ref(db,'rooms/'+roomId),{winner});
+  logMsg('기권! 상대 승리','me');
+};
+el('btnSwap').onclick = ()=>{
+  if(!roomId || state?.winner) return;
+  const newRole = myRole==='black'?'white':'black';
+  myRole = newRole;
+  el('meRole').textContent = myRole;
+  update(ref(db,'rooms/'+roomId),{turn:newRole});
+  logMsg('선/후 교환 완료','me');
+};
+
+drawBoard();
+</script>
+</body>
+</html>
